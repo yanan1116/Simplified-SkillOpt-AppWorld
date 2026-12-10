@@ -10,9 +10,10 @@
 - **Much of the training loop's safety machinery didn't help here.** Checking every edit before accepting it, the slow update and picking the "best" skill by validation score did not pay off. Accepting every edit did just as well, often better.
 - **So we made the loop lighter.** We use half the steps, drop the slow update and the per-edit check, and validate only twice. That cuts training work by about 76–79%, and the test score stays within noise of the full loop: 85.5% vs 87.5%, a gap that is not statistically significant.
 - **Turning on thinking for both models gives the best result: 92.3%.** The gain comes from the model that does the tasks, not the one that writes the skill.
+- **Train cheap, deploy with thinking.** A skill trained with a non-thinking executor scores 93.5% once the executor thinks at deploy time, on par with a skill trained with thinking on throughout. Training this way generates 64% fewer executor tokens; together with the lighter loop, about a tenth of what a full run with a thinking executor would.
 - **The light loop needs a smart optimizer.** When a 4B model wrote its own skill with no checks, one bad rule slipped in and the score crashed.
 
-Every number in this post comes from the full AppWorld test set: 585 tasks, each skill tested once.
+Every number in this post comes from the full AppWorld test set: 585 tasks, each skill tested once. The one exception is a run we stopped early, marked where it appears.
 
 ## What is SkillOpt?
 
@@ -403,6 +404,62 @@ To check whether a difference is real, we compare two skills task by task, count
 
 The reason is that the hard part is doing the task: long chains of API calls where one slip fails everything. That's where extra reasoning pays.
 
+### Train with thinking off, deploy with thinking on
+
+If thinking only helps while doing tasks, does the skill have to be *trained* with a thinking executor? We took the skill trained with executor thinking off (optimizer thinking on, the 86.5% row above) and tested it with executor thinking on:
+
+```markdown
+| Executor thinking on at test, Simplified recipe   | test_normal      | test_challenge   | Test (all)       |
+|---------------------------------------------------|------------------|------------------|------------------|
+| No skill                                          | 87.5% (147/168)  | 73.4% (306/417)  | 77.4% (453/585)  |
+| Skill trained with executor thinking on           | 96.4% (162/168)  | 90.6% (378/417)  | 92.3% (540/585)  |
+| Skill trained with executor thinking off          | 97.0% (163/168)  | 92.1% (384/417)  | 93.5% (547/585)  |
+```
+
+- The cheaply trained skill is as good as the one trained with thinking on. It solves 22 tasks the other misses and misses 15 the other solves (p = 0.32), so the 1.2-point edge is noise.
+- The same skill went from 86.5% to 93.5% just by letting the executor think at test time (54 tasks gained, 13 lost, p = 4e-7).
+
+So the thinking gain happens while the executor works, whatever executor the skill was trained with. You can train with the fast, non-thinking executor and switch thinking on for deployment.
+
+What that saves in training (both runs: Simplified recipe, optimizer thinking on):
+
+```markdown
+| Training cost                           | Executor thinking off | Executor thinking on | Change |
+|-----------------------------------------|-----------------------|----------------------|--------|
+| Agent episodes (train + dev runs)       | 351                   | 351                  | 0%     |
+| Executor generated tokens               | 352,601               | 978,621              | -64%   |
+| Generated tokens per executor call      | 87                    | 248                  | -65%   |
+| Executor prompt tokens                  | 41.4M                 | 46.3M                | -11%   |
+| All tokens (executor and optimizer)     | 43.5M                 | 49.4M                | -12%   |
+```
+
+Thinking costs almost nothing but generated tokens, and generating is the slow part of serving a model, one token at a time. Prompt tokens barely move because AppWorld prompts are long either way: few-shot example, skill and the whole conversation so far, much of it served from the prefix cache. So on AppWorld, where Qwen3.8 thinks only about 160 extra tokens per call, the saving in GPU time is smaller than 64%. On tasks that need long thinking it would be much larger.
+
+Put together with the lighter loop (76% fewer episodes), training generates roughly a tenth of the executor tokens that a 12-step run with a thinking executor would: about 0.35M against an estimated 4M. We did not run that full thinking loop. The estimate scales the thinking run's tokens per episode to the full loop's 1,449 episodes.
+
+### Every simplification we tried
+
+```markdown
+| #  | What we tried                                            | Models (exec / opt)  | Test result                                          | Training cost                  | Verdict      |
+|----|----------------------------------------------------------|----------------------|------------------------------------------------------|--------------------------------|--------------|
+| 1  | Stop at 6 steps instead of 12                            | 4B / 27B             | 38.3% (224/585) vs 36.1% (211/585) at step 12        | half the steps                 | kept         |
+| 2  | Ship Last instead of Best-on-dev                         | 4B / 27B             | 38.3% (224/585) vs 35.9% (210/585) for Best          | no per-step selection needed   | kept         |
+| 3  | Simplified: 1 + 2 + no slow update, meta skill or gate   | 27B / 27B            | 85.5% (500/585) vs 87.5% (512/585), p = 0.18         | -76% episodes                  | kept         |
+| 4  | Simplified with a 4B executor                            | 4B / 27B             | 34.5% (202/585) vs 36.1% (211/585), p = 0.53         | about -76% episodes            | kept         |
+| 5  | Simplified with a 4B optimizer                           | 4B / 4B              | 9.2% (54/585) vs 35.0% (205/585)                     | about -76% episodes            | breaks       |
+| 6  | Per-step gate on partial credit instead of no gate       | 27B / 27B            | 74.0% (211/285) vs 89.1% (254/285), first 285 tasks  | adds a dev check every step    | dropped      |
+| 7  | Cheap gate on 10 dev tasks per step                      | 27B / 27B            | stopped after step 2, not tested                     | small                          | not finished |
+| 8  | Optimizer thinking on                                    | 27B / 27B            | 86.5% (506/585) vs 85.5% (500/585), p = 0.57         | more optimizer tokens          | not needed   |
+| 9  | Train with executor thinking off, deploy with it on      | 27B / 27B            | 93.5% (547/585) vs 92.3% (540/585), p = 0.32         | -64% executor generated tokens | kept         |
+```
+
+Each row compares against the closest full or heavier setting: rows 1–5 against the full Accept Every Edit run, row 6 against Simplified, row 8 against Simplified with thinking off, row 9 against a skill trained with executor thinking on. All models are Qwen (27B = Qwen3.8-27B, 4B = Qwen3.5-4B).
+
+- **What paid off:** fewer steps (1), shipping Last (2), dropping the slow update, the meta skill and the per-step gate (3, 4), and training with a non-thinking executor (9). Together they cut training to about a quarter of the episodes and a tenth of the executor's generated tokens, with test scores within noise of the full loop.
+- **What didn't:** a per-step gate, even on a finer score (6). On a dev set where most candidates score above 90%, it accepted only one edit in six and froze an early skill. On the same 285 test tasks it missed 53 that Simplified solved and solved only 10 that Simplified missed. Optimizer thinking (8) cost more and added nothing.
+- **Where it breaks:** a weak optimizer with no gate (5). See the next section.
+- **Row 7** was stopped early to free the endpoint, so we can't say whether a small gate helps.
+
 ### When the light loop breaks: one bad rule, no safety net
 
 Remember the answer trap: if a task only asks you to *do* something, you must not hand in an answer. Both optimizers got this wrong at some point. Only one recovered.
@@ -438,6 +495,7 @@ This matches the original report's warning: in their no-gate stress test, a smal
 - **Watch out for an easy validation set.** When almost every candidate scores 90% or more, a strict gate is basically a coin flip. Use a bigger or harder validation set, or don't gate every step.
 - **Match the loop to the optimizer.** A strong optimizer can run the light loop. A weak one needs the gate.
 - **Spend thinking where the work is.** Executor thinking gave the biggest single boost; optimizer thinking gave none.
+- **Train cheap, deploy with thinking.** A skill trained with a non-thinking executor works just as well when the executor thinks at deploy time, so training can skip the thinking cost.
 - **Test on the full test set.** Score gaps of a few points are common, and testing the same 4B skill twice can move it by about 2 points. At one point, a smaller test subset made the light loop look better than the full one. The full 585 tasks said otherwise.
 
 ## Try it yourself
