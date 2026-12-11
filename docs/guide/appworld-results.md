@@ -115,6 +115,62 @@ Test success on all 585 test tasks:
 
 ¹ Earlier revision (tables above). The other cells use the current code. Sampling and token limits match the tables above (temperature 0.7, 16,384 tokens per executor call, 32,768 per optimizer call).
 
+### Train with executor thinking off, test with it on
+
+The Simplified skill of the Qwen3.8 off / on run (executor thinking off, optimizer thinking on during training) re-tested with executor thinking on. Eval only; nothing was retrained.
+
+| Executor thinking on at test, Simplified recipe | test_normal | test_challenge | Test (all) |
+|---|---|---|---|
+| No skill | 87.5% (147/168) | 73.4% (306/417) | 77.4% (453/585) |
+| Skill trained with executor thinking on (Qwen3.8 on / on) | 96.4% (162/168) | 90.6% (378/417) | 92.3% (540/585) |
+| Skill trained with executor thinking off (Qwen3.8 off / on) | 97.0% (163/168) | 92.1% (384/417) | 93.5% (547/585) |
+
+Training cost of the two skills (both Simplified, optimizer thinking on; from each run's `summary.json`):
+
+| | Executor thinking off | Executor thinking on | Change |
+|---|---|---|---|
+| Episodes during training (train rollouts + val) | 351 | 351 | 0% |
+| Executor generated tokens | 352,601 | 978,621 | −64% |
+| Generated tokens per executor call | 87 | 248 | −65% |
+| Executor prompt tokens | 41.4M | 46.3M | −11% |
+| All tokens (executor and optimizer) | 43.5M | 49.4M | −12% |
+
+The two training runs shared one endpoint at the same time, so their wall-clock times (10.3 h vs 12.0 h by the trainer's own count) are not a clean comparison.
+
+### Re-test noise and a final self-check
+
+Two more eval-only runs of the Qwen3.8 on / on Simplified Last skill, executor thinking on (`configs/appworld/qwen38_think_simplify.yaml`), current code:
+
+- **Re-test:** the unchanged skill, tested a second time.
+- **Self-check:** the same skill with one fixed section appended by hand (below). It was written after reading the first test's failures and was never trained or validated.
+
+| Executor thinking on, Qwen3.8 on / on Simplified Last skill | test_normal | test_challenge | Test (all) |
+|---|---|---|---|
+| First test | 96.4% (162/168) | 90.6% (378/417) | 92.3% (540/585) |
+| Re-test, unchanged skill | 94.6% (159/168) | 90.4% (377/417) | 91.6% (536/585) ² |
+| Skill + final self-check section | 97.0% (163/168) | 91.1% (380/417) | 92.8% (543/585) |
+
+² One test_challenge task failed after five model-call timeouts and counts as a failure; both other runs solved it.
+
+| Paired comparison (585 tasks) | Tasks won / lost | Two-sided sign test p |
+|---|---|---|
+| Re-test vs first test | 17 / 21 | 0.63 |
+| Self-check vs first test | 12 / 9 | 0.66 |
+| Self-check vs re-test | 18 / 11 | 0.26 |
+| Skill trained with executor thinking off (93.5%) vs re-test | 24 / 13 | 0.10 |
+
+The appended section:
+
+```markdown
+## Final Self-Check Before complete_task
+Before calling `apis.supervisor.complete_task(...)`, always run one explicit self-check:
+1. Re-read the task instruction and write out, as a short checklist in your reasoning, every requirement: each item to create, update, delete, send, or move; every condition (names, dates and time ranges, amounts, counts, "all" vs "only"); and whether the task asks for an answer.
+2. Query the current app state with read APIs (paginating fully) and check each checklist item against it: every required change is present, no required item was missed, and nothing outside the task was changed.
+3. If any item fails, fix it, then re-check that item.
+4. If an answer is required, recompute it from the verified data and return only the requested value.
+Do the check in one or two code executions so it fits the call budget. Call `complete_task` only after every checklist item passes.
+```
+
 ### Findings
 
 - **With a strong optimizer, Simplified keeps the gain at about a quarter of the training cost.** The differences to the 12-step Accept Every Edit run are within noise:
@@ -126,6 +182,9 @@ Test success on all 585 test tasks:
 - **Executor thinking helps; optimizer thinking does not.**
   - Turning on only the optimizer's thinking changed the score by +1.0 point (p = 0.57).
   - With thinking on for both roles, the skill reaches 92.3%: +14.9 points over No skill with the same executor (105 won / 18 lost, p < 1e-15) and +4.8 over the 12-step Accept Every Edit with thinking off (42 / 14, p = 2e-4).
+- **The skill does not need to be trained with a thinking executor.** The skill trained with executor thinking off scores 93.5% when tested with thinking on, level with the skill trained with thinking on (92.3%; 22 won / 15 lost, p = 0.32). The same skill gains 7.0 points from executor thinking at test time alone (86.5% → 93.5%; 54 / 13, p = 4e-7). Training with thinking off generates 64% fewer executor tokens; combined with Simplified's 76% fewer episodes, that is roughly a tenth of the executor tokens of a 12-step run with a thinking executor (about 0.35M vs an estimated 4.0M; that run was not done, the estimate scales the thinking run's tokens per episode to 1,449 episodes).
+- **Re-testing the same Qwen3.8 skill flips about 6.5% of tasks.** With executor thinking on, 38 of 585 tasks changed outcome (17 solved only in the re-test, 21 only in the first test; 31 of the 38 in test_challenge), and the total moved by 4 tasks (−0.7 points, p = 0.63). Differences of a few tasks between two Qwen3.8 thinking-on skills are within this noise; the thinking-off-trained skill is +11 tasks over the re-test (p = 0.10) and +7 over the first test (p = 0.32), level with both.
+- **A hand-written final self-check does not help.** Appending the self-check section gained 3 and 7 tasks over the two plain tests (p = 0.66 and 0.26). The remaining failures were near-misses: in the first test, 43 of the 45 failed tasks ended with the agent calling `complete_task`, and 39 passed at least half of the unit tests. With the section, the executor generated 9% more tokens per task (5,149 vs 4,726) but did not take more turns (median 15 vs 16), and budget-exhausted failures did not rise (1, vs 2 and 3 in the plain tests). Since the section was written after reading the test failures, this is a favourable test of the idea.
 - **Simplified needs a capable optimizer.** With the 4B optimizer the run ended at 9.2%, far below No skill.
   - The optimizer added a rule to answer action tasks with a confirmation text (for example "Successfully deleted X item(s)"), while AppWorld expects no answer for them, and never removed it.
   - Without a gate nothing stopped it: val at step 3 was already below the initial skill (12/57 vs 14/57).
@@ -137,6 +196,22 @@ Test success on all 585 test tasks:
 `qwen38_nothink_smokegate.yaml` adds a per-step smoke gate (`evaluation.smoke_gate_size`, `evaluation.smoke_gate_max_drop`): each candidate first runs on a fixed, seeded subset of the val set and is rejected if that subset's score drops by more than the allowed amount. Its run was stopped after two steps, so there is no result for it.
 
 **Known limitation.** With `selection_epoch_end_only`, if the last step of an epoch produces no edits (`skip_no_patches`), that epoch's val does not run. This happened at step 6 of the 4B / 4B run.
+
+### Summary of simplification attempts
+
+Each row compares against the closest full or heavier setting: rows 1–5 against the 12-step Accept Every Edit run of the same models, row 6 against Simplified, row 8 against Simplified with thinking off, row 9 against the skill trained with executor thinking on. 27B = Qwen3.8-27B, 4B = Qwen3.5-4B.
+
+| # | Change | Executor / optimizer | Test result | Training cost | Verdict |
+|---|---|---|---|---|---|
+| 1 | Stop at 6 steps instead of 12 | 4B / 27B | 38.3% (224/585) vs 36.1% (211/585) at step 12, p = 0.35 | half the steps | kept |
+| 2 | Ship Last instead of Best on val | 4B / 27B | 38.3% (224/585) vs 35.9% (210/585) for Best at step 6 | no per-step selection | kept |
+| 3 | Simplified (1 + 2, no slow update, no meta skill, no gate) | 27B / 27B, thinking off | 85.5% (500/585) vs 87.5% (512/585), p = 0.18 | −76% episodes, −79% executor prompt tokens | kept |
+| 4 | Simplified | 4B / 27B | 34.5% (202/585) vs 36.1% (211/585), p = 0.53 | about −76% episodes | kept |
+| 5 | Simplified | 4B / 4B | 9.2% (54/585) vs 35.2% (206/585) | about −76% episodes | breaks (keep a gate) |
+| 6 | Per-step gate on the soft score | 27B / 27B, thinking off | 74.0% (211/285) vs 89.1% (254/285) on the first 285 tasks (stopped) | adds a val run every step | dropped |
+| 7 | Smoke gate on 10 val tasks | 27B / 27B, thinking off | stopped after step 2, not tested | small | no result |
+| 8 | Optimizer thinking on | 27B / 27B | 86.5% (506/585) vs 85.5% (500/585), p = 0.57 | more optimizer tokens | not needed |
+| 9 | Train with executor thinking off, test with it on | 27B / 27B | 93.5% (547/585) vs 92.3% (540/585), p = 0.32 | −64% executor generated tokens | kept |
 
 ## Re-test with the current code
 
@@ -165,4 +240,6 @@ The No-skill baseline and the best skill of each 4B table were tested again with
 - **Shared "No skill" row.** Each table's No-skill score is one test run with an empty skill. It involves no optimizer code, so the same run serves as the baseline for all four columns. The two 4B tables share their executor and therefore their No-skill run.
 - **4B Gated test.** The two 4B Gated runs were tested on a 195-task subset (one task per scenario) during training, and on the remaining 390 tasks afterwards. Their 585-task scores combine the two, with the same skill.
 - **Split test runs.** Some 585-task scores combine two test runs of the same skill (the remaining tasks were moved to a second server): Simplified Qwen3.8 off / off (195 + 390), Simplified Qwen3.8 off / on (163 + 422) and No skill with Qwen3.8 thinking on (195 + 390).
+- **Thinking-transfer test.** The 93.5% cell is an eval-only run of the unchanged Qwen3.8 off / on Simplified Last skill with `configs/appworld/qwen38_think_simplify.yaml` (executor thinking on), current code, 8 workers on one endpoint.
+- **Re-test and self-check runs.** Both eval-only with `configs/appworld/qwen38_think_simplify.yaml`, current code, 8 workers per endpoint. The re-test ran on one endpoint. The self-check run split the 585 tasks by position (even / odd, 293 + 292) across two endpoints serving the same model, and its score merges the two halves.
 - **Qwen3.8 No skill, thinking off.** The Simplified table reuses the earlier-revision No-skill run (68.0%). An unfinished current-code re-test matched it on the 426 tasks it covered (65.7% vs 64.6%).

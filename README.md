@@ -13,7 +13,7 @@
 - **Train cheap, deploy with thinking.** A skill trained with a non-thinking executor scores 93.5% once the executor thinks at deploy time, on par with a skill trained with thinking on throughout. Training this way generates 64% fewer executor tokens; together with the lighter loop, about a tenth of what a full run with a thinking executor would.
 - **The light loop needs a smart optimizer.** When a 4B model wrote its own skill with no checks, one bad rule slipped in and the score crashed.
 
-Every number in this post comes from the full AppWorld test set: 585 tasks, each skill tested once. The one exception is a run we stopped early, marked where it appears.
+Every number in this post comes from the full AppWorld test set of 585 tasks, except one run we stopped early, marked where it appears. Each skill was tested once, except one we tested twice to measure how much a single test run can move.
 
 ## What is SkillOpt?
 
@@ -437,6 +437,22 @@ Thinking costs almost nothing but generated tokens, and generating is the slow p
 
 Put together with the lighter loop (76% fewer episodes), training generates roughly a tenth of the executor tokens that a 12-step run with a thinking executor would: about 0.35M against an estimated 4M. We did not run that full thinking loop. The estimate scales the thinking run's tokens per episode to the full loop's 1,449 episodes.
 
+### How noisy is one test, and does a final self-check help?
+
+Every comparison above rests on one test run per skill. To see how far a single run can move, we tested the thinking-on skill (92.3%) a second time, unchanged. We also tried a quick fix for its failures: one fixed section appended by hand to the same skill, eval only.
+
+```markdown
+| Executor thinking on, same learned skill | test_normal      | test_challenge   | Test (all)       |
+|------------------------------------------|------------------|------------------|------------------|
+| First test                               | 96.4% (162/168)  | 90.6% (378/417)  | 92.3% (540/585)  |
+| Re-test, nothing changed                 | 94.6% (159/168)  | 90.4% (377/417)  | 91.6% (536/585)  |
+| Plus a hand-written final self-check     | 97.0% (163/168)  | 91.1% (380/417)  | 92.8% (543/585)  |
+```
+
+**One test run is noisy.** The total moved by only 4 tasks, but 38 tasks (6.5%) changed outcome: 17 became solved and 21 failed, 31 of the 38 in test_challenge. So with Qwen3.8 thinking, two skills that differ by fewer than about 10 tasks are hard to tell apart. This also applies to the cheaply trained skill above: its 93.5% is 11 tasks above the re-test (24 gained, 13 lost, p = 0.10), still not a significant edge. One re-test task failed because the model server timed out; it counts as a failure.
+
+**A self-check reminder doesn't fix the remaining failures.** Of the 45 tasks the skill failed in its first test, 43 ended with the agent declaring the task done, and 39 passed at least half of AppWorld's checks. They look like near-misses, so we added a section telling the executor to list every requirement before finishing, check each against the app state with read APIs, fix what's missing and recompute the answer. It gained 3 and 7 tasks over the two plain tests (12 vs 9 and 18 vs 11 tasks won and lost, p = 0.66 and 0.26): within noise. The executor wrote out the checklist (9% more generated tokens per task) but made no more calls than before (median 15 turns per task vs 16). We wrote the section after reading the failures, which favours it, and it still didn't help: what's left is mistakes the agent doesn't notice, not checks it forgets to run.
+
 ### Every simplification we tried
 
 ```markdown
@@ -496,7 +512,8 @@ This matches the original report's warning: in their no-gate stress test, a smal
 - **Match the loop to the optimizer.** A strong optimizer can run the light loop. A weak one needs the gate.
 - **Spend thinking where the work is.** Executor thinking gave the biggest single boost; optimizer thinking gave none.
 - **Train cheap, deploy with thinking.** A skill trained with a non-thinking executor works just as well when the executor thinks at deploy time, so training can skip the thinking cost.
-- **Test on the full test set.** Score gaps of a few points are common, and testing the same 4B skill twice can move it by about 2 points. At one point, a smaller test subset made the light loop look better than the full one. The full 585 tasks said otherwise.
+- **Test on the full test set.** Score gaps of a few points are common, and testing the same 4B skill twice can move it by about 2 points. Testing the same Qwen3.8 skill twice changed the outcome of 38 of 585 tasks. At one point, a smaller test subset made the light loop look better than the full one. The full 585 tasks said otherwise.
+- **A reminder to double-check is not a fix.** A hand-written "check every requirement before finishing" section left the best skill's score unchanged.
 
 ## Try it yourself
 
